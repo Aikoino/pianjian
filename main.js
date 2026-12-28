@@ -1,23 +1,23 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, protocol } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, protocol, dialog, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
 // 图标路径
-const ICON_PATH = (() => {
-  const prodPath = path.join(process.resourcesPath || '', 'icon.png');
-  return fs.existsSync(prodPath) ? prodPath : path.join(__dirname, 'build', 'icon.png');
-})();
+const ICON_PATH = path.join(app.isPackaged ? process.resourcesPath : path.join(__dirname, 'build'), 'icon.ico');
 
 // 多实例数据目录覆盖
 global.__PIANJIAN_DATA_OVERRIDE = process.env.PIANJIAN_DATA_DIR || null;
 if (global.__PIANJIAN_DATA_OVERRIDE) {
+  const userDir = path.resolve(global.__PIANJIAN_DATA_OVERRIDE, 'pianjian');
+  fs.mkdirSync(userDir, { recursive: true });
+  app.setPath('userData', userDir);
   console.log('[sync] 数据目录覆盖:', global.__PIANJIAN_DATA_OVERRIDE);
 } else {
   console.log('[sync] 使用默认 appData 目录:', app.getPath('appData'));
 }
 
 const { exec } = require('child_process');
-const { flushNotes } = require('./server/data-store');
+const { loadNotes, flushNotes } = require('./server/data-store');
 const { getWindowBounds, setWindowBounds, getIsPinned } = require('./server/config-store');
 const syncManager = require('./server/sync-manager');
 const snap = require('./main/snap');
@@ -26,6 +26,18 @@ const ipc = require('./main/ipc-handlers');
 
 let mainWindow = null;
 let tray = null;
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+app.on('second-instance', () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  if (snap.getState()) snap.showWindow();
+  mainWindow.focus();
+});
 
 // ---- 创建窗口 ----
 function createWindow() {
@@ -36,12 +48,13 @@ function createWindow() {
     x: savedBounds?.x,
     y: savedBounds?.y,
     frame: false,
+    show: false,
     transparent: true,
     resizable: true,
     skipTaskbar: true,
     minWidth: 200,
     minHeight: 300,
-    icon: path.join(__dirname, 'build', 'icon.png'),
+    icon: ICON_PATH,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -128,6 +141,13 @@ function createTray() {
 
 // ---- 应用启动 ----
 app.whenReady().then(() => {
+  try {
+    loadNotes();
+  } catch (error) {
+    dialog.showErrorBox('片笺无法读取便签', error.message);
+    app.quit();
+    return;
+  }
   // 注册自定义协议，用于安全加载本地图片（替代 webSecurity: false）
   protocol.registerFileProtocol('local-img', (request, callback) => {
     const filePath = decodeURIComponent(request.url.replace('local-img://', ''));
@@ -151,10 +171,6 @@ app.whenReady().then(() => {
 
   // 注册 IPC
   ipc.registerIpcHandlers(mainWindow, app);
-
-  // 焦点追踪
-  app.on('browser-window-focus', () => snap.setAppFocused(true));
-  app.on('browser-window-blur', () => snap.setAppFocused(false));
 
   // 恢复贴边状态
   const { getSnapState } = require('./server/config-store');
@@ -185,18 +201,11 @@ app.whenReady().then(() => {
     }
   }, 5000);
 
-  // 开机自启 → 隐藏到托盘；否则显示窗口
-  // 开发模式下清除错误的自启动注册（electron.exe 无参数会显示欢迎页）
-  const isDev = !fs.existsSync(path.join(__dirname, 'app.asar'));
-  if (isDev && app.getLoginItemSettings().openAtLogin) {
-    console.log('[autoLaunch] 开发模式，清除自启动注册');
-    app.setLoginItemSettings({ openAtLogin: false });
-  }
-  if (app.getLoginItemSettings().openAtLogin) {
+  // 只在登录启动时隐藏，手动双击仍显示窗口。
+  if (app.isPackaged && process.argv.includes('--start-in-tray')) {
     mainWindow?.hide();
-  } else if (savedSnap) {
-    snap.showRestored(mainWindow);
   } else {
+    if (savedSnap) snap.showWindow();
     mainWindow?.show();
   }
 });
@@ -205,10 +214,41 @@ app.on('window-all-closed', () => {
   // 保持在托盘
 });
 
-app.on('before-quit', () => {
+// 托盘退出时，先提交编辑器中尚在防抖计时的内容，再刷新磁盘。
+let waitingForDraft = false;
+let draftFlushed = false;
+app.on('before-quit', (event) => {
+  if (!draftFlushed && mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+    event.preventDefault();
+    if (waitingForDraft) return;
+    waitingForDraft = true;
+    function finish() {
+      clearTimeout(timeout);
+      ipcMain.removeListener('notes:draftFlushed', finish);
+      waitingForDraft = false;
+      draftFlushed = true;
+      app.quit();
+    }
+    const timeout = setTimeout(finish, 2000);
+    ipcMain.once('notes:draftFlushed', finish);
+    mainWindow.webContents.send('notes:flushDraft');
+    return;
+  }
+  if (!flushNotes()) {
+    const choice = dialog.showMessageBoxSync({
+      type: 'error', title: '保存失败', message: '最新便签尚未写入磁盘，退出会丢失本次修改。',
+      buttons: ['返回并重试', '放弃未保存的修改并退出'], defaultId: 0, cancelId: 0
+    });
+    if (choice === 0) {
+      event.preventDefault();
+      draftFlushed = false;
+      ipc.setQuitting(false);
+      mainWindow?.show();
+      return;
+    }
+  }
   ipc.setQuitting(true);
   reminder.stopReminderCheck();
-  flushNotes();
   if (mainWindow && !mainWindow.isDestroyed() && !snap.getState()) {
     const bounds = mainWindow.getBounds();
     setWindowBounds(bounds);

@@ -6,6 +6,7 @@
 
 const { createServer } = require('./server/ws-server');
 const { connect } = require('./server/ws-client');
+const { mergeNotes, withCompletionTime } = require('./shared/notes');
 
 // ---- 测试工具 ----
 const results = { passed: 0, failed: 0 };
@@ -57,25 +58,23 @@ async function makeServer(code) {
   // 1. mergeNotes 合并逻辑
   console.log('\n1. mergeNotes 合并逻辑');
 
-  function mergeNotes(localNotes, remoteNotes) {
-    const merged = new Map();
-    for (const n of localNotes) merged.set(n.id, n);
-    for (const rn of remoteNotes) {
-      const existing = merged.get(rn.id);
-      if (!existing) {
-        merged.set(rn.id, rn);
-      } else {
-        const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-        const remoteTime = new Date(rn.updatedAt || rn.createdAt || 0).getTime();
-        if (remoteTime > existingTime) {
-          merged.set(rn.id, rn);
-        }
-      }
-    }
-    return Array.from(merged.values());
-  }
-
   await runTests([
+      { name: '完成、再编辑和撤销完成时间', fn: () => {
+        const time = '2026-12-28T03:00:00Z';
+        const note = withCompletionTime({ completed: false }, { completed: true }, time);
+        assertEqual(note.completedAt, time);
+        Object.assign(note, withCompletionTime(note, { content: '修改', completed: true }, 'later'));
+        assertEqual(note.completedAt, time);
+        assertEqual(withCompletionTime(note, { completed: false }, 'later').completedAt, null);
+      }},
+      { name: '从属端 1 秒内的新修改和删除仍然生效', fn: () => {
+        const old = { id: '1', updatedAt: '2026-01-01T00:00:00Z' };
+        const later = '2026-01-01T00:00:01Z';
+        const changed = { ...old, content: '手机编辑', updatedAt: later, deletedAt: later };
+        const [merged] = mergeNotes([old], [changed], 'follower');
+        assertEqual(merged.content, changed.content);
+        assertEqual(merged.deletedAt, later);
+      }},
       { name: '空数据合并', fn: () => {
         const r = mergeNotes([], []);
         assertEqual(r.length, 0, '应返回空数组');
@@ -225,18 +224,7 @@ async function makeServer(code) {
             if (msg.type === 'sync_full') {
               try {
                 // B 收到 A 的笔记，做合并验证
-                const merged = new Map();
-                for (const n of notesB) merged.set(n.id, n);
-                for (const rn of msg.notes) {
-                  const existing = merged.get(rn.id);
-                  if (!existing) merged.set(rn.id, rn);
-                  else {
-                    const et = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-                    const rt = new Date(rn.updatedAt || rn.createdAt || 0).getTime();
-                    if (rt > et) merged.set(rn.id, rn);
-                  }
-                }
-                const result = Array.from(merged.values());
+                const result = mergeNotes(notesB, msg.notes);
                 assertEqual(result.length, 3, '合并后有 3 条');
                 assert(result.find(n => n.id === 'a1'), '有 a1');
                 assert(result.find(n => n.id === 'a2'), '有 a2');

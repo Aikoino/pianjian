@@ -20,7 +20,7 @@ const sync = (() => {
     });
 
     window.electronAPI.onSyncDataChanged(() => {
-      state.init().then(() => notes.forceRender());
+      state.init();
     });
 
     window.electronAPI.getSyncStatus().then((s) => {

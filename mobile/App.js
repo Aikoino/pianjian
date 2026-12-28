@@ -1,11 +1,11 @@
 import { Buffer } from 'buffer';
 global.Buffer = Buffer;
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { Text } from 'react-native';
+import { ActivityIndicator, AppState, Text } from 'react-native';
 import HomeScreen from './src/screens/HomeScreen';
 import SyncScreen from './src/screens/SyncScreen';
 import notesStore from './src/store/notesStore';
@@ -16,14 +16,29 @@ import { checkForUpdate } from './src/utils/update';
 const Tab = createBottomTabNavigator();
 
 export default function App() {
+  const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   useEffect(() => {
-    notesStore.loadNotes();
+    notesStore.loadNotes().then(() => setReady(true)).catch(error => setLoadError(error.message));
     const unsubSync = syncManager.init();
     requestPermission();
-    // 延迟 3 秒检查更新，避免影响启动速度
-    setTimeout(checkForUpdate, 3000);
-    return () => { unsubSync(); };
+    const updateTimer = setTimeout(checkForUpdate, 3000);
+    return () => {
+      clearTimeout(updateTimer);
+      unsubSync();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const subscription = AppState.addEventListener('change', status => {
+      if (status === 'background') notesStore.saveNotesImmediate();
+    });
+    return () => subscription.remove();
+  }, [ready]);
+
+  if (loadError) return <Text>便签读取失败，请重新打开应用。{loadError}</Text>;
+  if (!ready) return <ActivityIndicator />;
 
   return (
     <NavigationContainer>

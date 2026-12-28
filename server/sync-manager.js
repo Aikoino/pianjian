@@ -1,5 +1,6 @@
+const { mergeNotes, shouldApply, withCompletionTime } = require('../shared/notes');
 const { loadNotes, saveNotes } = require('./data-store');
-const { getDeviceId, getDeviceName, setPairedDevice, clearPairedDevice } = require('./sync-store');
+const { getDeviceId, getDeviceName, setPairedDevice, clearPairedDevice, getPurgedIds } = require('./sync-store');
 const { startBroadcast, stopBroadcast, startListening, stopListening, getLocalIP } = require('./discovery');
 const { createServer } = require('./ws-server');
 const { connect } = require('./ws-client');
@@ -21,7 +22,6 @@ let statusCallbacks = [];
 let server = null;
 let client = null;
 let pairingTimer = null;
-let isApplyingRemote = false;
 
 function notifyStatus() {
   const s = { ...state, state: state.status };
@@ -48,46 +48,13 @@ function setStatus(s) {
   notifyStatus();
 }
 
-// ---- Merge logic ----
-
-function mergeNotes(localNotes, remoteNotes, remoteRole) {
-  const merged = new Map();
-  for (const n of localNotes) merged.set(n.id, n);
-  for (const rn of remoteNotes) {
-    const existing = merged.get(rn.id);
-    if (!existing) {
-      merged.set(rn.id, rn);
-    } else {
-      const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-      const remoteTime = new Date(rn.updatedAt || rn.createdAt || 0).getTime();
-      const diff = Math.abs(existingTime - remoteTime);
-      // 冲突：2秒内修改，发起端(authority)优先
-      if (diff < 2000 && remoteRole === 'follower') {
-        continue;
-      }
-      if (remoteTime > existingTime) {
-        merged.set(rn.id, rn);
-      }
-    }
-  }
-  return Array.from(merged.values());
-}
-
-function applyRemoteChange(handler) {
-  isApplyingRemote = true;
-  try {
-    handler();
-  } finally {
-    isApplyingRemote = false;
-  }
-}
-
 // ---- Broadcast to peer ----
 
 function broadcast(msg) {
   if (state.status !== 'connected') return;
-  if (server) server.broadcast(msg);
-  if (client) client.send(msg);
+  const outgoing = { role: state.role, ...msg };
+  if (state.role === 'authority') server?.broadcast(outgoing);
+  else client?.send(outgoing);
 }
 
 // ---- Pairing: initiator ----
@@ -109,6 +76,7 @@ async function startPairing() {
     (msg) => handleRemoteMessage(msg),
     (peerInfo) => {
       // Peer connected and authed
+      stopBroadcast();
       clearTimeout(pairingTimer);
       setPairedDevice({
         deviceId: peerInfo.deviceId,
@@ -117,7 +85,7 @@ async function startPairing() {
         wsPort: server.port,
         pairedAt: new Date().toISOString()
       });
-      setStatus({ status: 'connected', peerName: peerInfo.deviceName });
+      setStatus({ status: 'connected', role: 'authority', peerName: peerInfo.deviceName });
     },
     () => {
       // Peer disconnected
@@ -180,7 +148,7 @@ function joinWithCode(code) {
         wsPort: server ? server.port : 48484,
         pairedAt: new Date().toISOString()
       });
-      setStatus({ status: 'connected', peerName: peerInfo.deviceName });
+      setStatus({ status: 'connected', role: 'authority', peerName: peerInfo.deviceName });
     },
     () => {
       stopSync();
@@ -231,7 +199,7 @@ function joinWithCode(code) {
             wsPort: peerInfo.wsPort,
             pairedAt: new Date().toISOString()
           });
-          setStatus({ status: 'connected', peerName: peerInfo.deviceName });
+          setStatus({ status: 'connected', role: 'follower', peerName: peerInfo.deviceName });
           const notes = loadNotes();
           broadcast({ type: 'sync_full', notes, deviceId: getDeviceId(), role: 'follower' });
         },
@@ -293,56 +261,46 @@ function disconnect() {
 // ---- Remote message handling ----
 
 function handleRemoteMessage(msg) {
-  applyRemoteChange(() => {
-    switch (msg.type) {
-      case 'sync_full': {
-        const local = loadNotes();
-        const merged = mergeNotes(local, msg.notes, msg.role);
-        saveNotes(merged);
-        // 将合并后的完整数据发给从属端（标记为首轮同步）
-        if (server && state.status === 'connected') {
-          broadcast({ type: 'sync_full', notes: merged, deviceId: getDeviceId(), role: 'authority', initialSync: true });
-        }
-        break;
+  const notes = loadNotes();
+  switch (msg.type) {
+    case 'sync_full': {
+      if (!Array.isArray(msg.notes)) return;
+      const purged = getPurgedIds();
+      // 允许用户从备份重新导入已彻底删除的便签。
+      for (const note of notes) purged.delete(note.id);
+      const incoming = msg.notes.filter(note => {
+        if (!purged.has(note?.id)) return true;
+        broadcast({ type: 'note_delete', id: note.id });
+        return false;
+      });
+      const merged = mergeNotes(notes, incoming, msg.role);
+      saveNotes(merged);
+      if (state.role === 'authority' && !msg.initialSync) {
+        broadcast({ type: 'sync_full', notes: merged, deviceId: getDeviceId(), initialSync: true });
       }
-      case 'note_add': {
-        if (!msg.note) break;
-        if (findLocalNote(msg.note.id)) break; // already exists
-        const notes = loadNotes();
-        notes.push(msg.note);
-        saveNotes(notes);
-        break;
-      }
-      case 'note_update': {
-        if (!msg.id) break;
-        const notes = loadNotes();
-        const idx = notes.findIndex(n => n.id === msg.id);
-        if (idx === -1) break;
-        const existing = notes[idx];
-        const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-        const remoteTime = new Date(msg.updatedAt || '').getTime();
-        if (remoteTime > existingTime) {
-          Object.assign(notes[idx], msg.changes, { updatedAt: msg.updatedAt || new Date().toISOString() });
-          saveNotes(notes);
-        }
-        break;
-      }
-      case 'note_delete': {
-        if (!msg.id) break;
-        let notes = loadNotes();
-        notes = notes.filter(n => n.id !== msg.id);
-        saveNotes(notes);
-        break;
-      }
+      break;
     }
-  });
-
-  // Notify renderer to refresh
+    case 'note_add':
+      if (!msg.note?.id || notes.some(n => n.id === msg.note.id)) return;
+      notes.push(msg.note);
+      saveNotes(notes);
+      break;
+    case 'note_update': {
+      const local = notes.find(n => n.id === msg.id);
+      if (!local || !msg.updatedAt || !shouldApply(local, msg, msg.role)) return;
+      const changes = withCompletionTime(local, msg.changes, msg.updatedAt);
+      Object.assign(local, changes, { id: msg.id, updatedAt: msg.updatedAt });
+      saveNotes(notes);
+      break;
+    }
+    case 'note_delete':
+      if (!msg.id) return;
+      saveNotes(notes.filter(n => n.id !== msg.id));
+      break;
+    default:
+      return;
+  }
   notifyRenderer();
-}
-
-function findLocalNote(id) {
-  return loadNotes().find(n => n.id === id);
 }
 
 // ---- Notify renderer ----
@@ -390,7 +348,7 @@ function connectByIP(ip, port, code) {
         wsPort: port,
         pairedAt: new Date().toISOString()
       });
-      setStatus({ status: 'connected', peerName: '手机设备' });
+      setStatus({ status: 'connected', role: 'follower', peerName: '手机设备' });
       const notes = loadNotes();
       broadcast({ type: 'sync_full', notes, deviceId: getDeviceId(), role: 'follower' });
     },

@@ -78,6 +78,17 @@ function clearSnapState() {
   saveConfig(config);
 }
 
+function getSnapClickOnly() {
+  return loadConfig().snapClickOnly === true;
+}
+
+function setSnapClickOnly(enabled) {
+  const config = loadConfig();
+  config.snapClickOnly = enabled === true;
+  saveConfig(config);
+  return config.snapClickOnly;
+}
+
 function getIsPinned() {
   const config = loadConfig();
   return config.isPinned || false;
@@ -121,6 +132,7 @@ module.exports = {
   getCloseAction, setCloseAction,
   getWindowBounds, setWindowBounds,
   getSnapState, setSnapState, clearSnapState,
+  getSnapClickOnly, setSnapClickOnly,
   getIsPinned, setIsPinned,
   getTheme, setTheme,
   getReminderPresets, setReminderPresets

@@ -8,15 +8,17 @@
   --color-daily-bg: #FFCDD2;
   --color-daily-text: #B71C1C;
 
-  --color-bg: #f0efe9;
+  --color-bg: #f6f6f2;
   --color-surface: #ffffff;
   --color-text: #3a3a3a;
-  --color-text-muted: #999;
+  --color-text-muted: #686c70;
+  --action: #246854;
+  --action-soft: #e1efe8;
   --color-border: #e0ded8;
   --color-accent: #5b5b5b;
 
   --title-bar-height: 38px;
-  --sidebar-width: 48px;
+  --sidebar-width: 54px;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -28,6 +30,9 @@
 
 /* ---- 暗色主题 ---- */
 [data-theme="dark"] {
+  color-scheme: dark;
+  --action: #9fdbc7;
+  --action-soft: #183a30;
   --color-timeline-bg: #2d2233;
   --color-timeline-text: #F48FB1;
   --color-normal-bg: #1e2d1e;
@@ -40,7 +45,7 @@
   --color-bg: #121212;
   --color-surface: #1e1e1e;
   --color-text: #e0e0e0;
-  --color-text-muted: #888;
+  --color-text-muted: #a5abae;
   --color-border: #333;
   --color-accent: #aaa;
 
@@ -67,6 +72,8 @@
 [data-theme="dark"] .note-card__reminder-quick-btn:hover { background: rgba(255,255,255,0.1); }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
+[hidden] { display: none !important; }
+button:focus-visible { outline: 2px solid var(--action); outline-offset: -2px; }
 
 body {
   background: var(--color-bg);

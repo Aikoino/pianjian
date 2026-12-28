@@ -2,11 +2,13 @@
 const { ipcMain, dialog, shell, nativeTheme } = require('electron');
 const https = require('https');
 const fs = require('fs');
-const path = require('path');
 const { loadNotes, saveNotes } = require('../server/data-store');
+const { nextTimestamp, withCompletionTime } = require('../shared/notes');
+const { rememberPurgedIds } = require('../server/sync-store');
 const { getCloseAction, setCloseAction, setIsPinned, getIsPinned, getTheme, setTheme, getReminderPresets, setReminderPresets } = require('../server/config-store');
 const syncManager = require('../server/sync-manager');
 const snap = require('./snap');
+const { getSnapClickOnly, setSnapClickOnly } = require('../server/config-store');
 
 let mainWindow = null;
 let isPinned = false;
@@ -28,19 +30,31 @@ function compareVersions(a, b) {
 }
 
 // ---- notes 字段白名单 ----
-const NOTE_MUTABLE_FIELDS = ['content', 'type', 'customDate', 'collapsed', 'order'];
+const NOTE_MUTABLE_FIELDS = [
+  'content', 'type', 'customDate', 'completed', 'collapsed', 'order', 'deletedAt',
+  'remindAt', 'reminderRepeat', 'reminderRepeatDay', 'reminderRepeatDays', 'reminderRepeatInterval'
+];
 
 function sanitizeNoteChanges(changes) {
   const safe = {};
   for (const key of NOTE_MUTABLE_FIELDS) {
-    if (key in changes) safe[key] = changes[key];
+    if (Object.hasOwn(changes, key)) safe[key] = changes[key] ?? null;
   }
   return safe;
 }
 
-function isValidNoteArray(arr) {
-  return Array.isArray(arr) && arr.every(n => n && typeof n.id === 'string' && n.id.length > 0);
+function updateNote(id, changes) {
+  const notes = loadNotes();
+  const note = notes.find(n => n.id === id);
+  if (!note) return null;
+  const updatedAt = nextTimestamp(note);
+  const safe = withCompletionTime(note, sanitizeNoteChanges(changes), updatedAt);
+  Object.assign(note, safe, { updatedAt });
+  saveNotes(notes);
+  syncManager.broadcast({ type: 'note_update', id, changes: safe, updatedAt });
+  return { ...safe, updatedAt };
 }
+
 function checkForUpdate() {
   return new Promise((resolve) => {
     const options = {
@@ -77,6 +91,15 @@ function registerIpcHandlers(win, app) {
   isPinned = getIsPinned();
 
   // 窗口控制
+  ipcMain.handle('snap:getClickOnly', () => getSnapClickOnly());
+  ipcMain.handle('snap:setClickOnly', (_event, enabled) => setSnapClickOnly(enabled));
+  ipcMain.on('snap:hover', (_event, inside) => snap.hoverHandle(inside));
+  ipcMain.on('snap:reveal', () => {
+    if (snap.getState()) {
+      snap.showWindow();
+      mainWindow.focus();
+    }
+  });
   ipcMain.on('resize:start', () => {
     if (!snap.getState()) snap.startResizePoll();
   });
@@ -123,7 +146,7 @@ function registerIpcHandlers(win, app) {
   // 开机自启（使用 Electron 原生 API，无需 PowerShell）
   ipcMain.handle('autoLaunch:get', () => {
     try {
-      return app.getLoginItemSettings().openAtLogin || false;
+      return app.isPackaged && app.getLoginItemSettings({ args: ['--start-in-tray'] }).openAtLogin;
     } catch (e) {
       console.error('[autoLaunch] 获取自启状态失败:', e);
       return false;
@@ -133,12 +156,11 @@ function registerIpcHandlers(win, app) {
   ipcMain.handle('autoLaunch:set', (_event, enabled) => {
     try {
       // 开发模式下 electron.exe 无参数启动会显示欢迎页，跳过注册
-      const isDev = !fs.existsSync(path.join(__dirname, '..', 'app.asar'));
-      if (isDev) {
+      if (!app.isPackaged) {
         console.log('[autoLaunch] 开发模式，跳过自启动注册');
         return false;
       }
-      app.setLoginItemSettings({ openAtLogin: enabled });
+      app.setLoginItemSettings({ openAtLogin: enabled, args: ['--start-in-tray'] });
       return true;
     } catch (e) {
       console.error('[autoLaunch] 设置自启失败:', e);
@@ -178,45 +200,39 @@ function registerIpcHandlers(win, app) {
     syncManager.broadcast({ type: 'note_add', note });
   });
 
-  ipcMain.handle('notes:update', (_event, id, changes) => {
-    const notes = loadNotes();
-    const idx = notes.findIndex(n => n.id === id);
-    if (idx !== -1) {
-      const updatedAt = new Date().toISOString();
-      const safeChanges = sanitizeNoteChanges(changes);
-      Object.assign(notes[idx], safeChanges, { updatedAt });
-      saveNotes(notes);
-      syncManager.broadcast({ type: 'note_update', id, changes, updatedAt });
-    }
+  ipcMain.handle('notes:update', (_event, id, changes) => updateNote(id, changes));
+
+  ipcMain.handle('notes:delete', (_event, ids) => {
+    const selected = new Set(Array.isArray(ids) ? ids : [ids]);
+    const removed = [];
+    const remaining = loadNotes().filter(note => {
+      if (!note.deletedAt || !selected.has(note.id)) return true;
+      removed.push(note.id);
+      return false;
+    });
+    if (!removed.length) return removed;
+    rememberPurgedIds(removed);
+    saveNotes(remaining);
+    for (const id of removed) syncManager.broadcast({ type: 'note_delete', id });
+    return removed;
   });
 
-  ipcMain.handle('notes:delete', (_event, id) => {
-    let notes = loadNotes();
-    notes = notes.filter(n => n.id !== id);
-    saveNotes(notes);
-    syncManager.broadcast({ type: 'note_delete', id });
-  });
-
-  ipcMain.handle('notes:saveAll', (_event, orderedNotes) => {
-    if (!isValidNoteArray(orderedNotes)) {
-      console.error('[notes:saveAll] 无效数据，已拒绝');
-      return;
+  ipcMain.handle('notes:saveAll', (_event, orderedIds) => {
+    // 排序只改变顺序，避免旧的渲染进程快照覆盖刚同步的内容。
+    const byId = new Map(loadNotes().map(note => [note.id, note]));
+    const ordered = [];
+    for (const id of orderedIds) {
+      if (byId.has(id)) ordered.push(byId.get(id));
+      byId.delete(id);
     }
-    saveNotes(orderedNotes);
+    saveNotes([...ordered, ...byId.values()]);
   });
 
   ipcMain.handle('notes:setReminder', (_event, id, remindAt) => {
-    const notes = loadNotes();
-    const note = notes.find(n => n.id === id);
-    if (note) {
-      note.remindAt = remindAt || undefined;
-      const updatedAt = new Date().toISOString();
-      note.updatedAt = updatedAt;
-      saveNotes(notes);
-      syncManager.broadcast({ type: 'note_update', id, changes: { remindAt: note.remindAt }, updatedAt });
-      return true;
-    }
-    return false;
+    return updateNote(id, {
+      remindAt: remindAt || null, reminderRepeat: 'none', reminderRepeatDay: null,
+      reminderRepeatDays: null, reminderRepeatInterval: null
+    });
   });
 
   // ---- 导入/导出 ----
@@ -258,11 +274,15 @@ function registerIpcHandlers(win, app) {
       let added = 0;
       for (const note of valid) {
         if (!existingIds.has(note.id)) {
+          existingIds.add(note.id);
           merged.push(note);
           added++;
         }
       }
-      saveNotes(merged);
+      if (added) {
+        saveNotes(merged);
+        for (const note of merged.slice(existing.length)) syncManager.broadcast({ type: 'note_add', note });
+      }
       return { ok: true, total: valid.length, added, skipped: valid.length - added };
     } catch (e) {
       return { ok: false, error: e.message };

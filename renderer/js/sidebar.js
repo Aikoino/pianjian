@@ -1,6 +1,6 @@
 const sidebar = (() => {
-  const TYPES = ['all', 'daily', 'weekly', 'normal', 'timeline'];
-  const LABELS = { all: '全部', daily: '今日', weekly: '周', normal: '便签', timeline: '时间轴' };
+  const TYPES = ['all', 'daily', 'weekly', 'normal', 'timeline', 'done'];
+  const LABELS = { all: '全部', daily: '今日', weekly: '本周', normal: '便签', timeline: '时间轴', done: '已办' };
 
   let activeType = 'all';
   let filterCallback = null;
@@ -11,6 +11,7 @@ const sidebar = (() => {
       const tab = document.createElement('button');
       tab.className = `sidebar__tab sidebar__tab--${type}`;
       tab.dataset.type = type;
+      tab.title = type === 'done' ? '按完成时间查看已办' : LABELS[type] + ' · 数字为未完成数';
       tab.innerHTML = `
         <span class="sidebar__dot sidebar__dot--${type}"></span>
         <span class="sidebar__count sidebar__count--${type}"></span>
@@ -47,6 +48,7 @@ const sidebar = (() => {
     activeType = type;
     document.querySelectorAll('.sidebar__tab').forEach(t => {
       t.classList.toggle('sidebar__tab--active', t.dataset.type === type);
+      t.setAttribute('aria-pressed', t.dataset.type === type);
     });
     if (filterCallback) filterCallback(type);
   }
@@ -67,5 +69,5 @@ const sidebar = (() => {
     filterCallback = callback;
   }
 
-  return { init, getFilter, setActive, onFilterChange };
+  return { init, getFilter, setActive, onFilterChange, updateCounts };
 })();

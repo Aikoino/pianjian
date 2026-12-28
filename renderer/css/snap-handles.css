@@ -9,8 +9,10 @@ body.is-snapped {
 }
 
 body.is-snapped .title-bar,
-body.is-snapped .content-area {
-  display: none;
+body.is-snapped .content-area,
+body.is-snapped .app-container > :not(.snap-handles),
+body.is-snapped > :not(.app-container) {
+  display: none !important;
 }
 
 .snap-handles {
@@ -56,7 +58,6 @@ body.is-snapped .content-area {
 }
 
 .snap-handle:hover {
-  width: 34px;
   filter: brightness(1.1);
   box-shadow: 3px 0 12px rgba(0,0,0,0.22), 0 3px 8px rgba(0,0,0,0.15);
 }

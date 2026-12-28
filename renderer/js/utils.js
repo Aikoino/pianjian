@@ -6,10 +6,17 @@ function uuid() {
 // 防抖
 function debounce(fn, delay) {
   let timer;
-  return function (...args) {
+  function debounced(...args) {
     clearTimeout(timer);
     timer = setTimeout(() => fn.apply(this, args), delay);
-  };
+  }
+  debounced.cancel = () => clearTimeout(timer);
+  return debounced;
+}
+
+function localDateString(date = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-');
 }
 
 // timeline 条目自动晋升
@@ -18,10 +25,7 @@ function getEffectiveType(note) {
   if (note.type !== 'timeline' || !note.customDate) return note.type;
 
   const today = new Date();
-  // 使用本地时区日期（避免 toISOString() 返回 UTC 导致 off-by-one）
-  const todayStr = today.getFullYear() + '-' +
-    String(today.getMonth() + 1).padStart(2, '0') + '-' +
-    String(today.getDate()).padStart(2, '0');
+  const todayStr = localDateString(today);
   if (note.customDate === todayStr) return 'daily';
 
   const custom = new Date(note.customDate + 'T00:00:00');
@@ -34,13 +38,15 @@ function getEffectiveType(note) {
   return 'timeline';
 }
 
-// 统计各类便签数量（含回收站）
+// 侧栏数字代表未完成数。时间轴也包含已归到今日或本周的日程。
 function computeNoteCounts(notes) {
-  const counts = { all: 0, daily: 0, weekly: 0, normal: 0, timeline: 0, trash: 0 };
+  const counts = { all: 0, daily: 0, weekly: 0, normal: 0, timeline: 0, done: 0, trash: 0 };
   notes.forEach(n => {
     if (n.deletedAt) { counts.trash++; return; }
-    counts.all++; // 全部 = 非删除便签总数
+    if (n.completed) { counts.done++; return; }
+    counts.all++;
     const effective = getEffectiveType(n);
+    if (n.type === 'timeline' && effective !== 'timeline') counts.timeline++;
     if (counts[effective] !== undefined) counts[effective]++;
   });
   return counts;

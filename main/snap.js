@@ -1,9 +1,9 @@
 // 贴边隐藏/显示逻辑
 const { screen } = require('electron');
-const { getSnapState, setSnapState, clearSnapState } = require('../server/config-store');
+const { getSnapClickOnly, getIsPinned, setWindowBounds, setSnapState, clearSnapState } = require('../server/config-store');
 
 const SNAP = 50;
-const HANDLE_VISIBLE = 26;
+const HANDLE_VISIBLE = 28;
 const HOVER_DELAY = 500;
 const LEAVE_DELAY = 800;
 const UNSNAP_DISTANCE = 40;
@@ -19,10 +19,8 @@ let ignoreMoveTimer = null;
 let snapPending = null;
 let cooldownTimer = null;
 let unsnapCooldown = false;
-let hoverPoll = null;
-let hoverStart = 0;
-let leaveStart = 0;
-let appFocused = true;
+let hoverTimer = null;
+let leavePoll = null;
 
 // ---- Resize ----
 let isResizing = false;
@@ -46,13 +44,28 @@ function scheduleSaveBounds() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (snapState) return;
     const bounds = mainWindow.getBounds();
-    require('../server/config-store').setWindowBounds(bounds);
+    setWindowBounds(bounds);
   }, 300);
 }
 
 // ---- 贴边检测 ----
-let lastMoveTime = 0;
-let moveCountAfterEdge = 0;
+function dockAfterMove() {
+  snapPending = null;
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || snapState || unsnapCooldown || isResizing) return;
+  const bounds = mainWindow.getBounds();
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const left = bounds.x - area.x;
+  const right = area.x + area.width - bounds.x - bounds.width;
+  if (Math.min(left, right) > SNAP) return;
+  const edge = left < right ? 'left' : 'right';
+  const visibleX = edge === 'left' ? area.x : area.x + area.width - bounds.width;
+  const visibleY = Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height));
+  const hiddenX = edge === 'left' ? area.x - bounds.width + HANDLE_VISIBLE : area.x + area.width - HANDLE_VISIBLE;
+  snapState = { edge, visibleX, visibleY, hiddenX, hiddenY: visibleY };
+  setWindowBounds({ ...bounds, x: visibleX, y: visibleY });
+  setSnapState(snapState);
+  hideWindow();
+}
 
 function setupSnap() {
   mainWindow.on('move', () => {
@@ -71,57 +84,8 @@ function setupSnap() {
       return;
     }
 
-    if (unsnapCooldown) return;
-
     clearTimeout(snapPending);
-    snapPending = null;
-
-    const bounds = mainWindow.getBounds();
-    const display = screen.getDisplayMatching(bounds);
-    const { x: wx, width: ww } = display.workArea;
-    const distToLeft = bounds.x - wx;
-    const distToRight = (wx + ww) - (bounds.x + bounds.width);
-
-    let edge = null;
-    if (distToLeft <= SNAP || distToLeft < 0) edge = 'left';
-    else if (distToRight <= SNAP || distToRight < 0) edge = 'right';
-
-    if (edge) {
-      log(`检测到边缘: edge=${edge}`);
-      const now = Date.now();
-      if (now - lastMoveTime > 100) {
-        moveCountAfterEdge = 0;
-      }
-      moveCountAfterEdge++;
-      lastMoveTime = now;
-
-      if (moveCountAfterEdge === 1) {
-        snapPending = setTimeout(() => {
-          if (snapState || unsnapCooldown) return;
-          const cur = mainWindow.getBounds();
-          const curDisplay = screen.getDisplayMatching(cur);
-          const { x: cwx, width: cww } = curDisplay.workArea;
-          const cDistLeft = cur.x - cwx;
-          const cDistRight = (cwx + cww) - (cur.x + cur.width);
-          let snapEdge = null;
-          if (Math.abs(cDistLeft) <= SNAP) snapEdge = 'left';
-          else if (Math.abs(cDistRight) <= SNAP) snapEdge = 'right';
-          if (!snapEdge) return;
-
-          const visibleX = cur.x;
-          const visibleY = cur.y;
-          let hiddenX = snapEdge === 'right'
-            ? cwx + cww - HANDLE_VISIBLE
-            : cwx - cur.width + HANDLE_VISIBLE;
-
-          snapState = { edge: snapEdge, hiddenX, hiddenY: visibleY, visibleX, visibleY, isShowing: false };
-          setSnapState({ edge: snapEdge, hiddenX, hiddenY: visibleY, visibleX, visibleY });
-          setPosSafely(hiddenX, visibleY);
-          mainWindow.webContents.send('snap:changed', { snapped: true, edge: snapEdge, showing: false });
-          startHoverPoll();
-        }, 500);
-      }
-    }
+    if (!unsnapCooldown) snapPending = setTimeout(dockAfterMove, 500);
   });
 }
 
@@ -176,64 +140,40 @@ function stopResizePoll() {
   isResizing = false;
 }
 
-// ---- Hover 轮询 ----
-function startHoverPoll() {
-  stopHoverPoll();
-  hoverStart = 0;
-  leaveStart = 0;
-  hoverPoll = setInterval(() => {
-    if (!mainWindow || mainWindow.isDestroyed() || !snapState) { stopHoverPoll(); return; }
-    if (!appFocused) return;
-
-    const cursor = screen.getCursorScreenPoint();
-    const bounds = mainWindow.getBounds();
-
-    if (snapState.isShowing) {
-      const outside = cursor.x < bounds.x || cursor.x > bounds.x + bounds.width
-                   || cursor.y < bounds.y || cursor.y > bounds.y + bounds.height;
-      if (outside) {
-        if (!leaveStart) leaveStart = Date.now();
-        else if (Date.now() - leaveStart >= LEAVE_DELAY) {
-          hideWindow();
-          leaveStart = 0;
-        }
-      } else {
-        leaveStart = 0;
-      }
-    } else {
-      let inZone = false;
-      if (snapState.edge === 'right') {
-        inZone = cursor.x >= bounds.x && cursor.x <= bounds.x + HANDLE_VISIBLE
-              && cursor.y >= bounds.y && cursor.y <= bounds.y + bounds.height;
-      } else {
-        inZone = cursor.x >= bounds.x + bounds.width - HANDLE_VISIBLE
-              && cursor.x <= bounds.x + bounds.width
-              && cursor.y >= bounds.y && cursor.y <= bounds.y + bounds.height;
-      }
-
-      if (inZone) {
-        if (!hoverStart) hoverStart = Date.now();
-        else if (Date.now() - hoverStart >= HOVER_DELAY) {
-          showWindow();
-          hoverStart = 0; // 避免重复调用
-        }
-      } else {
-        hoverStart = 0;
-      }
-    }
-  }, 150);
+// 只有鼠标真正进入书签时才计时。隐藏时无需轮询整个屏幕边缘。
+function hoverHandle(inside) {
+  clearTimeout(hoverTimer);
+  if (!inside || !snapState || snapState.isShowing || getSnapClickOnly()) return;
+  hoverTimer = setTimeout(() => {
+    if (snapState && !snapState.isShowing && mainWindow.isVisible() && !getSnapClickOnly()) showWindow();
+  }, HOVER_DELAY);
 }
 
-function stopHoverPoll() {
-  if (hoverPoll) { clearInterval(hoverPoll); hoverPoll = null; }
-  hoverStart = 0;
-  leaveStart = 0;
+function stopTimers() {
+  clearTimeout(hoverTimer);
+  clearInterval(leavePoll);
+}
+
+function watchLeave() {
+  stopTimers();
+  let outsideSince = 0;
+  leavePoll = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !snapState?.isShowing) return stopTimers();
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = mainWindow.getBounds();
+    const inside = cursor.x >= bounds.x && cursor.x < bounds.x + bounds.width &&
+      cursor.y >= bounds.y && cursor.y < bounds.y + bounds.height;
+    if (inside || isResizing || !mainWindow.isVisible()) outsideSince = 0;
+    else if (!outsideSince) outsideSince = Date.now();
+    else if (Date.now() - outsideSince >= LEAVE_DELAY) hideWindow();
+  }, 150);
 }
 
 // ---- 公共操作 ----
 function unsnap() {
   if (!snapState || !mainWindow) return;
-  stopHoverPoll();
+  stopTimers();
+  mainWindow.setAlwaysOnTop(getIsPinned());
   clearTimeout(snapPending);
   snapState = null;
   clearSnapState();
@@ -250,26 +190,23 @@ function showWindow() {
   if (!snapState || !mainWindow) return;
   snapState.isShowing = true;
   setPosSafely(snapState.visibleX, snapState.visibleY);
+  mainWindow.setAlwaysOnTop(getIsPinned());
+  mainWindow.moveTop();
+  watchLeave();
   mainWindow.webContents.send('snap:changed', { snapped: true, edge: snapState.edge, showing: true });
 }
 
 function hideWindow() {
   if (!snapState || !mainWindow) return;
+  stopTimers();
   snapState.isShowing = false;
+  mainWindow.setAlwaysOnTop(true);
   setPosSafely(snapState.hiddenX, snapState.hiddenY);
   mainWindow.webContents.send('snap:changed', { snapped: true, edge: snapState.edge, showing: false });
 }
 
 function getState() {
   return snapState;
-}
-
-function setAppFocused(focused) {
-  appFocused = focused;
-  // 焦点恢复时重启轮询
-  if (focused && snapState && !snapState.isShowing && hoverPoll) {
-    startHoverPoll();
-  }
 }
 
 function restoreSnap(win, savedSnap) {
@@ -279,23 +216,15 @@ function restoreSnap(win, savedSnap) {
   const validX = savedSnap.visibleX >= wx && savedSnap.visibleX < wx + ww;
   const validY = savedSnap.visibleY >= wy && savedSnap.visibleY < wy + wh;
   if (validX && validY) {
-    snapState = { ...savedSnap, isShowing: false };
-    setPosSafely(snapState.hiddenX, snapState.hiddenY);
-    startHoverPoll();
-    mainWindow.webContents.send('snap:changed', { snapped: true, edge: snapState.edge, showing: false });
+    const width = win.getBounds().width;
+    const hiddenX = savedSnap.edge === 'left' ? wx - width + HANDLE_VISIBLE : wx + ww - HANDLE_VISIBLE;
+    snapState = { ...savedSnap, hiddenX, isShowing: false };
+    hideWindow();
     return true;
   } else {
     clearSnapState();
     return false;
   }
-}
-
-function showRestored(win) {
-  mainWindow = win;
-  if (!snapState) return;
-  snapState.isShowing = true;
-  setPosSafely(snapState.visibleX, snapState.visibleY);
-  mainWindow.webContents.send('snap:changed', { snapped: true, edge: snapState.edge, showing: true });
 }
 
 function initSnap(win) {
@@ -307,7 +236,7 @@ function initSnap(win) {
 }
 
 function cleanup() {
-  stopHoverPoll();
+  stopTimers();
   stopResizePoll();
   if (cooldownTimer) { clearTimeout(cooldownTimer); cooldownTimer = null; }
   if (snapPending) { clearTimeout(snapPending); snapPending = null; }
@@ -318,7 +247,6 @@ function cleanup() {
 module.exports = {
   initSnap, cleanup, scheduleSaveBounds,
   showWindow, hideWindow, unsnap,
-  getState, setAppFocused,
-  restoreSnap, showRestored,
+  getState, hoverHandle, restoreSnap,
   startResizePoll, stopResizePoll
 };

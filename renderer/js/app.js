@@ -53,7 +53,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   await state.init();
-  state.purgeOldNotes(); // 自动清理 30 天前的回收站便签
+  await state.purgeOldNotes(); // 自动清理 30 天前的回收站便签
   sidebar.init();
   notes.init();
   initTitleBar();
@@ -65,9 +65,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // 把手点击切换分类
   handles.querySelectorAll('.snap-handle').forEach(handle => {
+    handle.addEventListener('mouseenter', () => window.electronAPI.hoverSnap(true));
+    handle.addEventListener('mouseleave', () => window.electronAPI.hoverSnap(false));
     handle.addEventListener('click', () => {
       const type = handle.dataset.type;
       if (type) sidebar.setActive(type);
+      window.electronAPI.revealSnap();
     });
   });
 
@@ -87,6 +90,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   state.onChange(() => updateHandleCounts());
+
+  // 跨过午夜或电脑唤醒后，重新计算今日、本周和过期状态。
+  let currentDay = localDateString();
+  function refreshDay() {
+    const today = localDateString();
+    if (today === currentDay) return;
+    currentDay = today;
+    sidebar.updateCounts();
+    updateHandleCounts();
+    notes.refreshDate();
+  }
+  setInterval(refreshDay, 60000);
+  window.addEventListener('focus', refreshDay);
 
   // ---- 自由 resize 手柄 ----
   const resizeHandle = document.getElementById('resize-handle');

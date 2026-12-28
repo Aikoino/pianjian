@@ -80,7 +80,18 @@ function setDeviceName(name) {
   saveSync(sync);
 }
 
+// 彻底删除后只记 ID，离线设备重连时可辨认旧副本。
+function rememberPurgedIds(ids) {
+  const sync = loadSync();
+  sync.purgedIds = [...new Set([...(sync.purgedIds || []), ...ids])];
+  saveSync(sync);
+}
+
+function getPurgedIds() {
+  return new Set(loadSync().purgedIds || []);
+}
+
 module.exports = {
   getDeviceId, getPairedDevice, setPairedDevice, clearPairedDevice,
-  getDeviceName, setDeviceName
+  getDeviceName, setDeviceName, rememberPurgedIds, getPurgedIds
 };

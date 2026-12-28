@@ -2,8 +2,9 @@
   display: flex;
   align-items: center;
   height: var(--title-bar-height);
-  padding: 0 10px;
-  gap: 8px;
+  padding: 0 6px;
+  gap: 4px;
+  border-bottom: 1px solid var(--color-border);
   -webkit-app-region: drag;
   flex-shrink: 0;
 }
@@ -24,6 +25,10 @@
 }
 
 .title-bar__search-wrap--open {
+  position: absolute;
+  z-index: 110;
+  left: 6px;
+  right: 6px;
   background: var(--color-surface);
   box-shadow: var(--shadow-card);
   padding: 0 6px 0 4px;
@@ -45,7 +50,7 @@
 }
 
 .title-bar__search-wrap--open .title-bar__search {
-  width: 120px;
+  flex: 1;
 }
 
 .title-bar__search::placeholder {
@@ -60,7 +65,7 @@
 }
 
 .title-bar__btn {
-  width: 30px;
+  width: clamp(18px, calc((100vw - 52px) / 9), 30px);
   height: 28px;
   border-radius: var(--radius-sm);
   display: flex;
@@ -75,10 +80,15 @@
 }
 
 .title-bar__btn--add {
+  background: var(--action-soft);
+  color: var(--action);
   font-size: 18px;
   font-weight: 300;
   line-height: 1;
 }
+
+.edge-mode { display: flex; align-items: center; gap: 8px; }
+.edge-mode input { accent-color: var(--action); cursor: pointer; }
 
 .title-bar__btn--pin.active {
   color: #e65100;

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform, Modal } from 'react-native';
+import { localDateString } from '../../../shared/notes';
 import DateTimePicker from '@react-native-community/datetimepicker';
 
 export default function NoteCard({ note, color, onToggle, onUpdate, onDelete, onDateChange, onReminder }) {
@@ -7,6 +8,7 @@ export default function NoteCard({ note, color, onToggle, onUpdate, onDelete, on
   const [text, setText] = useState(note.content);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showReminderPicker, setShowReminderPicker] = useState(false);
+  const [reminderDate, setReminderDate] = useState(null);
 
   useEffect(() => {
     if (!editing) setText(note.content);
@@ -23,16 +25,27 @@ export default function NoteCard({ note, color, onToggle, onUpdate, onDelete, on
   const showReminder = note.type === 'daily' || note.type === 'weekly' || note.type === 'timeline';
 
   function handleReminderChange(event, selectedDate) {
-    if (Platform.OS === 'android') setShowReminderPicker(false);
-    if (selectedDate && onReminder) {
-      onReminder(selectedDate.toISOString());
+    if (Platform.OS === 'android') {
+      if (event.type === 'dismissed' || !selectedDate) {
+        setReminderDate(null);
+        setShowReminderPicker(false);
+        return;
+      }
+      if (!reminderDate) {
+        setReminderDate(selectedDate);
+        return;
+      }
+      selectedDate.setFullYear(reminderDate.getFullYear(), reminderDate.getMonth(), reminderDate.getDate());
+      setReminderDate(null);
+      setShowReminderPicker(false);
     }
+    if (selectedDate) onReminder?.(selectedDate.toISOString());
   }
 
   function handleDateChange(event, selectedDate) {
     if (Platform.OS === 'android') setShowDatePicker(false);
-    if (selectedDate && onDateChange) {
-      onDateChange(selectedDate.toISOString().slice(0, 10));
+    if (event.type !== 'dismissed' && selectedDate && onDateChange) {
+      onDateChange(localDateString(selectedDate));
     }
   }
 
@@ -64,6 +77,11 @@ export default function NoteCard({ note, color, onToggle, onUpdate, onDelete, on
 
       {/* 底部操作栏 */}
       <View style={styles.footer}>
+        {note.completed && note.completedAt && (
+          <Text style={styles.footerLabel}>完成于 {new Date(note.completedAt).toLocaleString('zh-CN', {
+            month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+          })}</Text>
+        )}
         {note.type === 'timeline' && (
           <TouchableOpacity onPress={() => setShowDatePicker(true)} style={styles.footerBtn}>
             <Text style={styles.footerIcon}>📅</Text>
@@ -90,8 +108,10 @@ export default function NoteCard({ note, color, onToggle, onUpdate, onDelete, on
       {/* 提醒时间选择器 */}
       {showReminderPicker && (
         <DateTimePicker
-          value={note.remindAt ? new Date(note.remindAt) : new Date()}
-          mode="datetime" display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+          key={reminderDate ? 'time' : 'date'}
+          value={reminderDate || (note.remindAt ? new Date(note.remindAt) : new Date())}
+          mode={Platform.OS === 'ios' ? 'datetime' : reminderDate ? 'time' : 'date'}
+          display={Platform.OS === 'ios' ? 'spinner' : 'default'}
           onChange={handleReminderChange}
           minimumDate={new Date()}
         />
@@ -121,7 +141,7 @@ const styles = StyleSheet.create({
   input: { flex: 1, fontSize: 15, lineHeight: 22, color: '#333', padding: 0 },
   completedText: { textDecorationLine: 'line-through', color: '#999' },
   expiredText: { color: '#999' },
-  footer: { flexDirection: 'row', alignItems: 'center', marginTop: 6, marginLeft: 28, gap: 12 },
+  footer: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginTop: 6, marginLeft: 28, gap: 12 },
   footerBtn: { flexDirection: 'row', alignItems: 'center', gap: 3, backgroundColor: 'rgba(255,255,255,0.6)', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
   footerIcon: { fontSize: 13 },
   footerLabel: { fontSize: 12, color: '#555' },

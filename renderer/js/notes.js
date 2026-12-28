@@ -1,6 +1,14 @@
 const notes = (() => {
   let lastRendered = new Map(); // id → { key, element }
   let searchQuery = '';
+  let saveActiveDraft = null;
+  let selectedDate = '';
+  let followToday = false;
+  let hideCompleted = localStorage.getItem('hideCompleted') === 'true';
+  const quickForm = document.getElementById('quick-note');
+  const quickInput = document.getElementById('quick-content');
+  const dateFilter = document.getElementById('date-filter');
+  const dateChoice = document.getElementById('date-choice');
 
   // ---- Markdown 渲染缓存 ----
   const mdCache = new Map(); // content → HTML
@@ -190,45 +198,94 @@ const notes = (() => {
     return stripInline(firstLine.replace(/^#{1,3}\s*/, '').replace(/^[-*]\s+/, '').replace(/^\d+\.\s+/, '')).trim();
   }
 
+  function completionDate(note) {
+    return Number.isFinite(Date.parse(note.completedAt)) ? localDateString(new Date(note.completedAt)) : '';
+  }
+
   function getFiltered() {
-    const allNotes = state.getNotes();
-    const typeFilter = sidebar.getFilter();
-
-    // 回收站视图
-    if (typeFilter === 'trash') {
-      return allNotes.filter(n => n.deletedAt);
-    }
-
-    // 全部视图：只排除已删除
-    if (typeFilter === 'all') {
-      return allNotes.filter(n => {
-        if (n.deletedAt) return false;
-        if (searchQuery && !(n.content || '').toLowerCase().includes(searchQuery)) return false;
-        return true;
-      });
-    }
-
-    // 分类视图：排除已删除，匹配类型
-    return allNotes.filter(n => {
-      if (n.deletedAt) return false;
-      if (typeFilter === 'timeline') {
-        if (n.type !== 'timeline') return false;
-      } else {
-        if (getEffectiveType(n) !== typeFilter) return false;
-      }
-      if (searchQuery && !(n.content || '').toLowerCase().includes(searchQuery)) return false;
-      return true;
+    const type = sidebar.getFilter();
+    const filtered = state.getNotes().filter(note => {
+      if (type === 'trash') return !!note.deletedAt;
+      if (note.deletedAt || (searchQuery && !(note.content || '').toLowerCase().includes(searchQuery))) return false;
+      if (type === 'done') return note.completed && (!selectedDate || completionDate(note) === selectedDate);
+      if (type === 'timeline') return note.type === type && (!selectedDate || note.customDate === selectedDate);
+      return type === 'all' || getEffectiveType(note) === type;
+    });
+    if (type === 'trash') return filtered;
+    return filtered.sort((a, b) => {
+      if (!!a.completed !== !!b.completed) return a.completed ? 1 : -1;
+      if (a.completed) return (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0);
+      if (type === 'timeline') return (a.customDate || '9999').localeCompare(b.customDate || '9999');
+      return 0;
     });
   }
 
-  // 渲染键：涵盖所有影响卡片呈现的字段
-  // 注意：不包含 updatedAt/content，避免编辑时防抖保存触发重建导致退出编辑模式
-  // 同步更新通过 forceRender 标记触发全量重渲染
+  function setDateFilter(value, today = false) {
+    selectedDate = value;
+    followToday = today;
+    dateChoice.value = value;
+    document.getElementById('date-all').setAttribute('aria-pressed', !value);
+    document.getElementById('date-today').setAttribute('aria-pressed', today);
+    render();
+    document.getElementById('notes-area').scrollTop = 0;
+  }
+
+  function refreshDate() {
+    if (followToday) setDateFilter(localDateString(), true);
+    else render();
+  }
+
+  function selectView(type) {
+    dateFilter.hidden = type !== 'timeline' && type !== 'done';
+    dateChoice.setAttribute('aria-label', type === 'done' ? '按完成日期筛选' : '按日程日期筛选');
+    quickForm.hidden = type === 'done' || type === 'trash';
+    const prompts = { daily: '添加今日待办', weekly: '添加本周待办', timeline: '添加日程', normal: '记一条便签' };
+    quickInput.placeholder = (prompts[type] || prompts.normal) + '…';
+    setDateFilter('');
+  }
+
+  async function addInCategory(type, content = '') {
+    const current = sidebar.getFilter();
+    const customDate = current === 'timeline' ? selectedDate : '';
+    const note = await state.addNote(type, null, { content, customDate });
+    if (!content && current !== type) sidebar.setActive(type);
+    lastRendered.get(note.id)?.element.scrollIntoView({ block: 'nearest' });
+    return note;
+  }
+
+  function initQuickEntry() {
+    const submit = quickForm.querySelector('button');
+    quickInput.addEventListener('input', () => { submit.disabled = !quickInput.value.trim(); });
+    quickInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.isComposing) event.preventDefault();
+    });
+    quickForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const text = quickInput.value;
+      if (!text.trim() || submit.disabled) return;
+      const type = sidebar.getFilter();
+      submit.disabled = true;
+      try {
+        await addInCategory(type === 'all' ? 'normal' : type, text.trim());
+        if (quickInput.value === text) quickInput.value = '';
+        quickInput.focus();
+      } finally {
+        submit.disabled = !quickInput.value.trim();
+      }
+    });
+    dateChoice.addEventListener('change', () => setDateFilter(dateChoice.value));
+    document.getElementById('date-all').addEventListener('click', () => setDateFilter(''));
+    document.getElementById('date-today').addEventListener('click', () => setDateFilter(localDateString(), true));
+  }
+
   function renderKey(n) {
-    return `${n.id}:${n.completed ? 1 : 0}:${getEffectiveType(n)}:${n.collapsed ? 1 : 0}:${n.remindAt || ''}:${n.deletedAt || ''}`;
+    return [n.id, n.completed, n.completedAt, getEffectiveType(n), isExpired(n), n.collapsed, n.remindAt, n.deletedAt,
+      n.customDate, n.reminderRepeat, n.reminderRepeatDays, n.reminderRepeatInterval].join(':');
   }
 
   function init() {
+    window.electronAPI.onFlushDraft(() => saveActiveDraft?.());
+    window.addEventListener('blur', () => saveActiveDraft?.());
     state.onChange(() => {
       const filtered = getFiltered();
       let changed = false;
@@ -240,7 +297,7 @@ const notes = (() => {
         for (let i = 0; i < filtered.length; i++) {
           const note = filtered[i];
           const prev = lastRendered.get(note.id);
-          if (!prev || prev.key !== renderKey(note) || lastIds[i] !== note.id) {
+          if (!prev || prev.key !== renderKey(note) || prev.content !== note.content || lastIds[i] !== note.id) {
             changed = true;
             break;
           }
@@ -248,11 +305,12 @@ const notes = (() => {
       }
       if (changed) render();
     });
-    sidebar.onFilterChange(() => render());
+    initQuickEntry();
+    sidebar.onFilterChange(selectView);
 
     // 监听主进程提醒触发：更新本地状态、高亮卡片、重渲染
-    window.electronAPI.onReminderTriggered((noteId) => {
-      state.onReminderTriggeredFromMain(noteId);
+    window.electronAPI.onReminderTriggered((noteId, changes) => {
+      state.onReminderTriggeredFromMain(noteId, changes);
       // 触发闪烁高亮视觉反馈
       const card = document.querySelector(`.note-card[data-id="${noteId}"]`);
       if (card) {
@@ -268,16 +326,16 @@ const notes = (() => {
       if (e.target.closest('.note-card')) return;
       e.preventDefault();
       const typeFilter = sidebar.getFilter();
-      if (typeFilter === 'trash') return;
+      if (typeFilter === 'trash' || typeFilter === 'done') return;
       contextMenu.show(e.clientX, e.clientY, [
-        { label: '今日待办', icon: '🔴', action: () => { state.addNote('daily'); sidebar.setActive('daily'); } },
-        { label: '周待办', icon: '🟠', action: () => { state.addNote('weekly'); sidebar.setActive('weekly'); } },
-        { label: '普通便签', icon: '🟢', action: () => { state.addNote('normal'); sidebar.setActive('normal'); } },
-        { label: '时间轴', icon: '🩷', action: () => { state.addNote('timeline'); sidebar.setActive('timeline'); } },
+        { label: '今日待办', icon: '🔴', action: () => addInCategory('daily') },
+        { label: '周待办', icon: '🟠', action: () => addInCategory('weekly') },
+        { label: '普通便签', icon: '🟢', action: () => addInCategory('normal') },
+        { label: '时间轴', icon: '🩷', action: () => addInCategory('timeline') },
       ]);
     });
 
-    render();
+    selectView(sidebar.getFilter());
   }
 
   // 全局点击关闭提醒弹窗
@@ -314,16 +372,15 @@ const notes = (() => {
     if (filtered.length === 0) {
       lastRendered.clear();
       container.innerHTML = '';
-      const msg = isTrash
-        ? '回收站是空的'
-        : searchQuery
-          ? '没有匹配的便签'
-          : '暂无便签，点击 + 添加';
-      container.innerHTML = `
-        <div class="notes-empty">
-          <span class="notes-empty__icon">${isTrash ? '&#x1F5D1;' : '&#x1F4DD;'}</span>
-          <span>${msg}</span>
-        </div>`;
+      let msg = '在上方输入内容，按回车添加';
+      if (isTrash) msg = '回收站是空的';
+      else if (searchQuery) msg = '没有匹配的便签';
+      else if (sidebar.getFilter() === 'done') msg = selectedDate ? '这天没有完成记录' : '完成的事项会显示在这里';
+      else if (selectedDate) msg = '这天还没有日程';
+      const empty = document.createElement('div');
+      empty.className = 'notes-empty';
+      empty.textContent = msg;
+      container.appendChild(empty);
       return;
     }
 
@@ -339,9 +396,7 @@ const notes = (() => {
       purgeBtn.textContent = '清空回收站';
       purgeBtn.addEventListener('click', async () => {
         if (confirm('确定清空回收站？所有便签将被彻底删除。')) {
-          for (const n of filtered) {
-            await state.permanentDeleteNote(n.id);
-          }
+          await state.permanentDeleteNote(filtered.map(n => n.id));
         }
       });
       header.appendChild(purgeBtn);
@@ -361,17 +416,42 @@ const notes = (() => {
 
     // 1. 复用或重建卡片
     const cards = [];
+    const history = sidebar.getFilter() === 'done';
+    const firstDone = filtered.findIndex(note => note.completed);
+    let previousDay;
     for (const note of filtered) {
+      if (history) {
+        const day = completionDate(note);
+        if (day !== previousDay) {
+          const heading = document.createElement('h3');
+          heading.className = 'history-day';
+          heading.textContent = day === localDateString() ? '今天' : day || '完成时间未知';
+          cards.push(heading);
+          previousDay = day;
+        }
+      } else if (!searchQuery && note === filtered[firstDone]) {
+        const toggle = document.createElement('button');
+        toggle.className = 'completed-toggle';
+        toggle.textContent = '已完成 ' + (filtered.length - firstDone);
+        toggle.setAttribute('aria-expanded', !hideCompleted);
+        toggle.addEventListener('click', () => {
+          hideCompleted = !hideCompleted;
+          localStorage.setItem('hideCompleted', String(hideCompleted));
+          render();
+        });
+        cards.push(toggle);
+      }
       const key = renderKey(note);
       const prev = lastRendered.get(note.id);
-      if (prev && prev.key === key) {
+      if (prev && ((prev.key === key && prev.content === note.content) || prev.editing)) {
         newRendered.set(note.id, prev);
         cards.push(prev.element);
       } else {
         const el = createCard(note);
-        newRendered.set(note.id, { key, element: el });
+        newRendered.set(note.id, { key, content: note.content, element: el });
         cards.push(el);
       }
+      newRendered.get(note.id).element.hidden = !!(note.completed && hideCompleted && !history && !searchQuery);
     }
 
     // 2. 移除不再显示的卡片、回收站 header、尾部拖放区域
@@ -418,7 +498,7 @@ const notes = (() => {
           state.reorderNotes(draggedId, null, 'end');
         }
       });
-      container.appendChild(trailingZone);
+      container.insertBefore(trailingZone, container.querySelector('.completed-toggle, .note-card--completed'));
     }
 
     lastRendered = newRendered;
@@ -495,7 +575,7 @@ const notes = (() => {
 
     const bellBtn = document.createElement('button');
     bellBtn.className = 'note-card__reminder-bell';
-    bellBtn.textContent = '\u{1F514}';
+    bellBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 10a6 6 0 0 0-12 0c0 5-2 6-2 7h16c0-1-2-2-2-7M10 20a2.5 2.5 0 0 0 4 0M12 2v2"/></svg>';
     if (note.remindAt) {
       bellBtn.classList.add('active');
       const d = new Date(note.remindAt);
@@ -512,7 +592,28 @@ const notes = (() => {
     } else {
       bellBtn.title = '设置提醒';
     }
+    bellBtn.setAttribute('aria-label', bellBtn.title);
 
+    bellBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const previous = document.querySelector('.note-card__reminder-popup');
+      previous?.remove();
+      if (previous?.dataset.noteId === note.id && previous.classList.contains('visible')) return;
+      const popup = createReminderPopup(note);
+      popup.dataset.noteId = note.id;
+      document.body.appendChild(popup);
+      popup.classList.add('visible');
+      const rect = bellBtn.getBoundingClientRect();
+      const left = Math.min(rect.right - popup.offsetWidth, window.innerWidth - popup.offsetWidth - 4);
+      const top = rect.bottom + popup.offsetHeight < window.innerHeight ? rect.bottom + 4 : rect.top - popup.offsetHeight - 4;
+      popup.style.left = Math.max(4, left) + 'px';
+      popup.style.top = Math.max(4, top) + 'px';
+    });
+    reminderEl.appendChild(bellBtn);
+    return reminderEl;
+  }
+
+  function createReminderPopup(note) {
     const popup = document.createElement('div');
     popup.className = 'note-card__reminder-popup';
 
@@ -523,7 +624,6 @@ const notes = (() => {
     async function loadQuickButtons() {
       quickRow.innerHTML = '';
       const presets = await window.electronAPI.getReminderPresets();
-      console.log('[quick] 加载预设:', JSON.stringify(presets));
       presets.forEach(preset => {
         const btn = document.createElement('button');
         btn.className = 'note-card__reminder-quick-btn';
@@ -570,7 +670,7 @@ const notes = (() => {
         case 'tomorrow': {
           const d = new Date(now);
           d.setDate(d.getDate() + 1);
-          d.setHours(preset.hour || 9, preset.minute || 0, 0, 0);
+          d.setHours(preset.hour ?? 9, preset.minute || 0, 0, 0);
           return d;
         }
         case 'nextWeekday': {
@@ -578,7 +678,7 @@ const notes = (() => {
           const target = preset.weekday ?? 1;
           const daysUntil = (target - d.getDay() + 7) % 7 || 7;
           d.setDate(d.getDate() + daysUntil);
-          d.setHours(preset.hour || 9, preset.minute || 0, 0, 0);
+          d.setHours(preset.hour ?? 9, preset.minute || 0, 0, 0);
           return d;
         }
         default: return null;
@@ -589,11 +689,11 @@ const notes = (() => {
     dateInput.type = 'date';
     dateInput.className = 'note-card__reminder-date-input';
     if (note.remindAt) {
-      dateInput.value = new Date(note.remindAt).toISOString().slice(0, 10);
+      dateInput.value = localDateString(new Date(note.remindAt));
     } else if (note.type === 'timeline' && note.customDate) {
       dateInput.value = note.customDate;
     } else {
-      dateInput.value = new Date().toISOString().slice(0, 10);
+      dateInput.value = localDateString();
     }
 
     const timeInput = document.createElement('input');
@@ -635,7 +735,6 @@ const notes = (() => {
       weekChecks.push(cb);
       lbl.appendChild(cb);
       lbl.appendChild(document.createTextNode(label));
-      lbl.addEventListener('click', e => { e.stopPropagation(); cb.checked = !cb.checked; });
       weekDaysRow.appendChild(lbl);
     });
 
@@ -680,18 +779,18 @@ const notes = (() => {
         const [hours, minutes] = timeInput.value.split(':').map(Number);
         const remindAt = new Date(y, m - 1, d, hours, minutes).toISOString();
         const repeat = repeatSelect.value;
-        const changes = { remindAt };
-        if (repeat !== 'none') {
-          changes.reminderRepeat = repeat;
-          if (repeat === 'weekly') {
-            changes.reminderRepeatDays = weekChecks.filter(cb => cb.checked).map(cb => Number(cb.value));
-          } else if (repeat === 'custom') {
-            changes.reminderRepeatInterval = Number(customInput.value) || 1;
-          }
-        } else {
-          changes.reminderRepeat = 'none';
-          changes.reminderRepeatDays = undefined;
-          changes.reminderRepeatInterval = undefined;
+        const changes = {
+          remindAt, reminderRepeat: repeat, reminderRepeatDay: null,
+          reminderRepeatDays: null, reminderRepeatInterval: null
+        };
+        if (repeat === 'weekly') {
+          changes.reminderRepeatDays = weekChecks.filter(cb => cb.checked).map(cb => Number(cb.value));
+          if (!changes.reminderRepeatDays.length) changes.reminderRepeatDays.push(new Date(remindAt).getDay());
+        } else if (repeat === 'custom') {
+          if (!customInput.reportValidity()) return;
+          changes.reminderRepeatInterval = Number(customInput.value) || 1;
+        } else if (repeat === 'monthly' || repeat === 'yearly') {
+          changes.reminderRepeatDay = d;
         }
         await state.updateNote(note.id, changes);
         popup.classList.remove('visible');
@@ -712,33 +811,7 @@ const notes = (() => {
     }
 
     popup.appendChild(popupRow);
-
-    bellBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      document.querySelectorAll('.note-card__reminder-popup.visible').forEach(p => {
-        if (p !== popup) p.classList.remove('visible');
-      });
-      const rect = bellBtn.getBoundingClientRect();
-      const spaceAbove = rect.top;
-      const spaceBelow = window.innerHeight - rect.bottom;
-      const spaceRight = window.innerWidth - rect.right;
-      popup.style.left = spaceRight >= 200 ? (rect.right + 4) + 'px' : (rect.left - 200) + 'px';
-      popup.style.right = 'auto';
-      popup.style.top = 'auto';
-      popup.style.bottom = 'auto';
-      if (spaceBelow >= 140) {
-        popup.style.top = (rect.bottom + 4) + 'px';
-      } else if (spaceAbove >= 140) {
-        popup.style.bottom = (window.innerHeight - rect.top + 4) + 'px';
-      } else {
-        popup.style.top = (rect.bottom + 4) + 'px';
-      }
-      popup.classList.toggle('visible');
-    });
-
-    reminderEl.appendChild(bellBtn);
-    document.body.appendChild(popup);
-    return reminderEl;
+    return popup;
   }
 
   function createCard(note) {
@@ -877,6 +950,7 @@ const notes = (() => {
     }
 
     let isEditing = false;
+    let lastDraft;
 
     // ---- 格式工具栏 ----
     const toolbar = document.createElement('div');
@@ -961,6 +1035,9 @@ const notes = (() => {
     // 显示模式：渲染 Markdown HTML，不可编辑
     function showDisplayMode() {
       isEditing = false;
+      const multiline = hasMultipleLines(note.content);
+      toggleBtn.hidden = !multiline;
+      card.classList.toggle('note-card--brief', !multiline && !note.completed && note.type !== 'timeline');
       body.contentEditable = 'false';
       body.innerHTML = renderMarkdown(note.content);
       body.classList.remove('note-card__body--editing');
@@ -970,6 +1047,11 @@ const notes = (() => {
     // 编辑模式：显示原始 Markdown，可编辑
     function showEditMode() {
       isEditing = true;
+      card.classList.remove('note-card--brief');
+      saveActiveDraft = saveContent;
+      lastDraft = note.content;
+      const entry = lastRendered.get(note.id);
+      if (entry) entry.editing = true;
       body.contentEditable = 'true';
       body.textContent = note.content;
       body.classList.add('note-card__body--editing');
@@ -978,23 +1060,29 @@ const notes = (() => {
       placeCaretAtEnd(body);
     }
 
-    // 从编辑模式退出，保存内容并切回显示模式
-    function exitEditMode() {
+    function saveContent() {
       if (!isEditing) return;
       const content = extractTextFromHtml(body.innerHTML);
-      // 如果内容没变，只切模式不触发状态更新
-      if (content === note.content) {
-        showDisplayMode();
-        return;
-      }
+      if (content === lastDraft) return;
+      lastDraft = content;
       note.content = content;
-      // 直接切回显示模式（用新内容渲染），不等 state 重建卡片
-      isEditing = false;
-      body.contentEditable = 'false';
-      body.innerHTML = renderMarkdown(content);
-      body.classList.remove('note-card__body--editing');
-      // 同步到主进程 + 本地 state（不触发 notify，避免卡片重建）
-      window.electronAPI.updateNote(note.id, { content });
+      const entry = lastRendered.get(note.id);
+      if (entry?.element === card) entry.content = content;
+      updateSummary();
+      return window.electronAPI.updateNote(note.id, { content });
+    }
+
+    const saveDebounced = debounce(saveContent, 300);
+    function exitEditMode() {
+      saveDebounced.cancel();
+      saveContent();
+      if (saveActiveDraft === saveContent) saveActiveDraft = null;
+      showDisplayMode();
+      const entry = lastRendered.get(note.id);
+      if (entry?.element === card) {
+        entry.editing = false;
+        if (entry.key !== renderKey(note) || entry.content !== note.content) render();
+      }
     }
 
     // 收起/展开按钮（放在卡片右上角，紧邻内容）
@@ -1019,13 +1107,6 @@ const notes = (() => {
     } else {
       summaryExpandBtn.style.display = 'none';
     }
-
-    const saveDebounced = debounce(async () => {
-      const content = extractTextFromHtml(body.innerHTML);
-      note.content = content;
-      // 直接写主进程，不触发 state.notify（避免编辑时卡片重建）
-      window.electronAPI.updateNote(note.id, { content });
-    }, 300);
 
     body.addEventListener('input', saveDebounced);
 
@@ -1066,6 +1147,16 @@ const notes = (() => {
       metaLeft.appendChild(createReminderControl(note));
     }
 
+    if (note.completed && completionDate(note)) {
+      const stamp = document.createElement('time');
+      stamp.className = 'completed-time';
+      stamp.dateTime = note.completedAt;
+      const when = formatTime(note.completedAt);
+      stamp.title = '完成于 ' + when;
+      stamp.textContent = '完成于 ' + (completionDate(note) === localDateString() ? when.slice(11) : when.slice(5));
+      metaLeft.appendChild(stamp);
+    }
+
     const delBtn = document.createElement('button');
     delBtn.className = 'note-card__delete';
     delBtn.innerHTML = '&times;';
@@ -1090,7 +1181,7 @@ const notes = (() => {
 
     // 卡片点击：折叠→展开，显示→编辑（排除按钮、链接和弹窗）
     card.addEventListener('click', (e) => {
-      if (e.target.closest('.note-card__check, .note-card__delete, .note-card__reminder, .note-card__toggle, a, .note-card__reminder-popup, .note-card__drag-handle')) return;
+      if (e.target.closest('.note-card__check, .note-card__meta, .note-card__toggle, a, .note-card__reminder-popup, .note-card__drag-handle')) return;
 
       if (card.classList.contains('note-card--collapsed')) {
         expand();
@@ -1102,6 +1193,7 @@ const notes = (() => {
     function expand() {
       card.classList.remove('note-card--collapsed');
       note.collapsed = false;
+      state.updateNote(note.id, { collapsed: false });
       showDisplayMode();
       updateSummaryFromBody();
       toggleBtn.textContent = '收起';
@@ -1114,6 +1206,7 @@ const notes = (() => {
       if (!hasMultipleLines(note.content)) return;
       if (!card.classList.contains('note-card--collapsed')) {
         note.collapsed = true;
+        state.updateNote(note.id, { collapsed: true });
         updateSummaryFromBody();
         card.classList.add('note-card--collapsed');
         toggleBtn.style.display = 'none';
@@ -1123,7 +1216,7 @@ const notes = (() => {
 
     // 失焦 → 退出编辑模式
     body.addEventListener('focusout', (e) => {
-      if (isEditing && !card.contains(e.relatedTarget)) {
+      if (isEditing && !toolbar.contains(e.relatedTarget)) {
         exitEditMode();
       }
     });
@@ -1136,8 +1229,10 @@ const notes = (() => {
     // 摘要插入到卡片顶部
     card.insertBefore(summary, card.firstChild);
 
-    if (!note.content) {
-      setTimeout(() => showEditMode(), 50);
+    if (!note.content && !note.completed && !note.collapsed) {
+      setTimeout(() => {
+        if (card.isConnected && !isEditing && !document.activeElement?.isContentEditable) showEditMode();
+      }, 50);
     }
 
     // ---- 右键菜单 ----
@@ -1157,10 +1252,8 @@ const notes = (() => {
         if (note.type !== 'normal' || sidebar.getFilter() === 'normal' || sidebar.getFilter() === 'all') {
           items.push({ label: note.completed ? '取消完成' : '标记完成', icon: note.completed ? '↩' : '✓', action: () => state.updateNote(note.id, { completed: !note.completed }) });
         }
-        items.push({ label: '设置提醒', icon: '⏰', action: () => {
-          const bell = card.querySelector('.note-card__reminder .note-card__bell');
-          if (bell) bell.click();
-        }});
+        const bell = card.querySelector('.note-card__reminder-bell');
+        if (bell) items.push({ label: '设置提醒', icon: '⏰', action: () => bell.click() });
         items.push({ sep: true });
         items.push({ label: '删除', icon: '🗑', action: () => state.deleteNote(note.id), danger: true });
         contextMenu.show(e.clientX, e.clientY, items);
@@ -1172,11 +1265,7 @@ const notes = (() => {
 
   function isExpired(note) {
     if (note.type !== 'timeline' || !note.customDate || note.completed) return false;
-    const today = new Date();
-    const todayStr = today.getFullYear() + '-' +
-      String(today.getMonth() + 1).padStart(2, '0') + '-' +
-      String(today.getDate()).padStart(2, '0');
-    return note.customDate < todayStr;
+    return note.customDate < localDateString();
   }
 
   function formatTime(iso) {
@@ -1191,5 +1280,5 @@ const notes = (() => {
     render();
   }
 
-  return { init, setSearch, forceRender };
+  return { init, setSearch, forceRender, addInCategory, refreshDate };
 })();

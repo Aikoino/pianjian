@@ -3,7 +3,16 @@ const state = (() => {
   const listeners = new Set();
 
   async function init() {
-    notes = await window.electronAPI.getNotes();
+    const incoming = await window.electronAPI.getNotes();
+    const existing = new Map(notes.map(n => [n.id, n]));
+    notes = incoming.map(note => {
+      const local = existing.get(note.id);
+      if (!local) return note;
+      for (const key of Object.keys(local)) {
+        if (!(key in note)) delete local[key];
+      }
+      return Object.assign(local, note);
+    });
     notify();
   }
 
@@ -11,18 +20,18 @@ const state = (() => {
     return notes;
   }
 
-  async function addNote(type, remindAt) {
+  async function addNote(type, remindAt, { content = '', customDate } = {}) {
     const note = {
       id: uuid(),
       type,
-      content: '',
+      content,
       completed: false,
       collapsed: false,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
     if (type === 'timeline') {
-      note.customDate = new Date().toISOString().slice(0, 10);
+      note.customDate = customDate || localDateString();
     }
     if (remindAt) {
       note.remindAt = remindAt;
@@ -33,40 +42,29 @@ const state = (() => {
     return note;
   }
 
+  function applyChanges(id, changes) {
+    const note = notes.find(n => n.id === id);
+    if (!note || !changes) return;
+    Object.assign(note, changes);
+    notify();
+  }
+
   async function updateNote(id, changes) {
-    await window.electronAPI.updateNote(id, changes);
-    const note = notes.find(n => n.id === id);
-    if (note) {
-      Object.assign(note, changes);
-      note.updatedAt = new Date().toISOString();
-    }
-    notify();
+    applyChanges(id, await window.electronAPI.updateNote(id, changes));
   }
 
-  async function deleteNote(id) {
-    // 软删除：标记 deletedAt，不从数组移除
-    const note = notes.find(n => n.id === id);
-    if (note) {
-      note.deletedAt = new Date().toISOString();
-      note.updatedAt = new Date().toISOString();
-      await window.electronAPI.updateNote(id, { deletedAt: note.deletedAt, updatedAt: note.updatedAt });
-    }
-    notify();
+  function deleteNote(id) {
+    return updateNote(id, { deletedAt: new Date().toISOString() });
   }
 
-  async function restoreNote(id) {
-    const note = notes.find(n => n.id === id);
-    if (note) {
-      note.deletedAt = null;
-      note.updatedAt = new Date().toISOString();
-      await window.electronAPI.updateNote(id, { deletedAt: null, updatedAt: note.updatedAt });
-    }
-    notify();
+  function restoreNote(id) {
+    return updateNote(id, { deletedAt: null });
   }
 
-  async function permanentDeleteNote(id) {
-    await window.electronAPI.deleteNote(id);
-    notes = notes.filter(n => n.id !== id);
+  async function permanentDeleteNote(ids) {
+    const removed = new Set(await window.electronAPI.deleteNote(ids));
+    if (!removed.size) return;
+    notes = notes.filter(n => !removed.has(n.id));
     notify();
   }
 
@@ -79,13 +77,7 @@ const state = (() => {
     const now = Date.now();
     const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
     const toPurge = notes.filter(n => n.deletedAt && (now - new Date(n.deletedAt).getTime()) > THIRTY_DAYS);
-    for (const note of toPurge) {
-      await window.electronAPI.deleteNote(note.id);
-    }
-    if (toPurge.length > 0) {
-      notes = notes.filter(n => !toPurge.find(p => p.id === n.id));
-      notify();
-    }
+    if (toPurge.length) await permanentDeleteNote(toPurge.map(n => n.id));
   }
 
   // 拖拽排序：将 noteId 移动到 targetId 之前/之后，或末尾
@@ -103,7 +95,7 @@ const state = (() => {
     }
     // 持久化新顺序
     try {
-      await window.electronAPI.saveAllNotes(notes);
+      await window.electronAPI.saveAllNotes(notes.map(n => n.id));
     } catch (e) {
       console.error('[state] 保存排序失败:', e);
     }
@@ -111,29 +103,7 @@ const state = (() => {
   }
 
   async function setReminder(id, remindAt) {
-    await window.electronAPI.setReminder(id, remindAt);
-    const note = notes.find(n => n.id === id);
-    if (note) {
-      note.remindAt = remindAt;
-      if (!remindAt) {
-        // 取消提醒时清除重复字段
-        note.reminderRepeat = undefined;
-        note.reminderRepeatDays = undefined;
-        note.reminderRepeatInterval = undefined;
-      }
-      note.updatedAt = new Date().toISOString();
-    }
-    notify();
-  }
-
-  // 主进程提醒触发后的回调：更新本地状态并触发 UI 重渲染
-  function onReminderTriggeredFromMain(noteId) {
-    const note = notes.find(n => n.id === noteId);
-    if (note) {
-      note.remindAt = undefined;
-      note.updatedAt = new Date().toISOString();
-    }
-    notify();
+    applyChanges(id, await window.electronAPI.setReminder(id, remindAt));
   }
 
   function onChange(callback) {
@@ -145,5 +115,5 @@ const state = (() => {
     listeners.forEach(fn => fn(notes));
   }
 
-  return { init, getNotes, addNote, updateNote, deleteNote, restoreNote, permanentDeleteNote, getDeletedNotes, purgeOldNotes, reorderNotes, setReminder, onReminderTriggeredFromMain, onChange };
+  return { init, getNotes, addNote, updateNote, deleteNote, restoreNote, permanentDeleteNote, getDeletedNotes, purgeOldNotes, reorderNotes, setReminder, onReminderTriggeredFromMain: applyChanges, onChange };
 })();

@@ -3,6 +3,7 @@ import {
   View, Text, FlatList, TouchableOpacity, TextInput, StyleSheet, Alert,
 } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { localDateString } from '../../../shared/notes';
 import notesStore from '../store/notesStore';
 import NoteCard from '../components/NoteCard';
 
@@ -21,7 +22,7 @@ const TYPE_COLORS = {
 };
 
 export default function HomeScreen() {
-  const [notes, setNotes] = useState([]);
+  const [notes, setNotes] = useState(() => [...notesStore.getNotes()]);
   const [activeTab, setActiveTab] = useState('daily');
   const [searchText, setSearchText] = useState('');
   const [showSearch, setShowSearch] = useState(false);
@@ -36,7 +37,7 @@ export default function HomeScreen() {
   function getEffectiveType(note) {
     if (note.type !== 'timeline' || !note.customDate) return note.type;
     const today = new Date();
-    const todayStr = today.toISOString().slice(0, 10);
+    const todayStr = localDateString(today);
     if (note.customDate === todayStr) return 'daily';
     const custom = new Date(note.customDate + 'T00:00:00');
     const dow = today.getDay();
@@ -49,6 +50,7 @@ export default function HomeScreen() {
 
   const filteredNotes = notes
     .filter(n => {
+      if (n.deletedAt) return false;
       if (activeTab === 'timeline') return n.type === 'timeline';
       return getEffectiveType(n) === activeTab;
     })
@@ -56,7 +58,11 @@ export default function HomeScreen() {
       if (!searchText) return true;
       return n.content.toLowerCase().includes(searchText.toLowerCase());
     })
-    .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+    .sort((a, b) => {
+      if (!!a.completed !== !!b.completed) return a.completed ? 1 : -1;
+      if (a.completed) return (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0);
+      return new Date(b.updatedAt) - new Date(a.updatedAt);
+    });
 
   const handleAdd = useCallback(() => {
     if (activeTab === 'timeline') {
@@ -71,8 +77,8 @@ export default function HomeScreen() {
   function handleAddDateChange(event, selectedDate) {
     setShowAddDatePicker(false);
     setPendingAddType(null);
-    if (selectedDate) {
-      notesStore.addNote('timeline', selectedDate.toISOString().slice(0, 10));
+    if (event.type !== 'dismissed' && selectedDate) {
+      notesStore.addNote('timeline', localDateString(selectedDate));
     }
   }
 

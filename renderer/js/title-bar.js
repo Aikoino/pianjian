@@ -23,9 +23,7 @@ function initTitleBar() {
     item.addEventListener('click', async () => {
       const type = item.dataset.type;
       addPopup.classList.remove('visible');
-      const note = await state.addNote(type);
-      sidebar.setActive(type);
-      console.log('已添加便签:', note.id, note.type);
+      await notes.addInCategory(type);
     });
   });
 
@@ -116,6 +114,11 @@ function initTitleBar() {
   // ---- 更多菜单 ----
   const moreBtn = document.getElementById('btn-more');
   const moreMenu = document.getElementById('more-menu');
+  const clickOnly = document.getElementById('snap-click-only');
+  window.electronAPI.getSnapClickOnly().then(value => { clickOnly.checked = value; });
+  clickOnly.addEventListener('change', async () => {
+    clickOnly.checked = await window.electronAPI.setSnapClickOnly(clickOnly.checked);
+  });
 
   moreBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -123,7 +126,8 @@ function initTitleBar() {
     if (moreMenu.classList.contains('visible')) {
       const rect = moreBtn.getBoundingClientRect();
       moreMenu.style.top = (rect.bottom + 2) + 'px';
-      moreMenu.style.right = (window.innerWidth - rect.right) + 'px';
+      const margin = Math.min(window.innerWidth - rect.right, window.innerWidth - moreMenu.offsetWidth - 4);
+      moreMenu.style.right = Math.max(4, margin) + 'px';
     }
   });
 
@@ -253,8 +257,7 @@ function initTitleBar() {
     // Ctrl+N → 新建普通便签
     if (e.ctrlKey && e.key === 'n') {
       e.preventDefault();
-      const note = await state.addNote('normal');
-      sidebar.setActive('normal');
+      await notes.addInCategory('normal');
       return;
     }
     // Esc → 关闭弹窗（优先级：搜索 > 添加弹窗）

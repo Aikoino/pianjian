@@ -12,6 +12,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // 贴边状态
+  hoverSnap: (inside) => ipcRenderer.send('snap:hover', inside),
+  revealSnap: () => ipcRenderer.send('snap:reveal'),
+  getSnapClickOnly: () => ipcRenderer.invoke('snap:getClickOnly'),
+  setSnapClickOnly: (enabled) => ipcRenderer.invoke('snap:setClickOnly', enabled),
   onSnapChanged: (callback) => {
     const handler = (_event, state) => callback(state);
     ipcRenderer.on('snap:changed', handler);
@@ -46,6 +50,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateNote: (id, changes) => ipcRenderer.invoke('notes:update', id, changes),
   deleteNote: (id) => ipcRenderer.invoke('notes:delete', id),
   saveAllNotes: (notes) => ipcRenderer.invoke('notes:saveAll', notes),
+  onFlushDraft: (save) => {
+    ipcRenderer.on('notes:flushDraft', async () => {
+      await save();
+      ipcRenderer.send('notes:draftFlushed');
+    });
+  },
 
   // 提醒
   setReminder: (id, remindAt) => ipcRenderer.invoke('notes:setReminder', id, remindAt),
@@ -55,7 +65,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   importJSON: () => ipcRenderer.invoke('import:json'),
   exportMarkdown: (selectedIds) => ipcRenderer.invoke('export:markdown', selectedIds),
   onReminderTriggered: (callback) => {
-    const handler = (_event, noteId) => callback(noteId);
+    const handler = (_event, noteId, changes) => callback(noteId, changes);
     ipcRenderer.on('reminder:triggered', handler);
     return () => ipcRenderer.removeListener('reminder:triggered', handler);
   },

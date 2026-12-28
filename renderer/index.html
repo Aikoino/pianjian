@@ -166,6 +166,10 @@
 
     <!-- 更多菜单 -->
     <div class="more-menu" id="more-menu">
+      <label class="more-menu__item edge-mode">
+        <input type="checkbox" id="snap-click-only">贴边时仅点击展开
+      </label>
+      <div class="more-menu__sep"></div>
       <div class="more-menu__item" id="menu-export-json">📦 备份数据 (JSON)</div>
       <div class="more-menu__item" id="menu-import-json">📥 恢复数据 (JSON)</div>
       <div class="more-menu__sep"></div>
@@ -196,7 +200,18 @@
     <!-- 内容区域 -->
     <main class="content-area">
       <nav class="sidebar" id="sidebar"></nav>
-      <div class="notes-area" id="notes-area"></div>
+      <section class="notebook">
+        <div class="date-filter" id="date-filter" hidden>
+          <button type="button" id="date-all">全部</button>
+          <button type="button" id="date-today">今天</button>
+          <input type="date" id="date-choice" aria-label="筛选日期">
+        </div>
+        <form class="quick-note" id="quick-note">
+          <input type="text" id="quick-content" autocomplete="off" aria-label="快速添加" placeholder="记一条便签…">
+          <button type="submit" title="回车添加" aria-label="添加" disabled>添加</button>
+        </form>
+        <div class="notes-area" id="notes-area"></div>
+      </section>
     </main>
 
     <!-- 右下角 resize 手柄 -->
